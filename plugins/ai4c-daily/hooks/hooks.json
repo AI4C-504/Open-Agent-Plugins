@@ -1,0 +1,42 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(startup|resume)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -IB -X utf8 \"${PLUGIN_ROOT}/hooks/catchup.py\"",
+            "timeout": 600,
+            "commandWindows": "py -3 -IB -X utf8 -c \"import os,runpy;runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'],'hooks','catchup.py'),run_name='__main__')\"",
+            "async": true
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -IB -X utf8 \"${PLUGIN_ROOT}/hooks/collect.py\"",
+            "timeout": 5,
+            "commandWindows": "py -3 -IB -X utf8 -c \"import os,runpy;runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'],'hooks','collect.py'),run_name='__main__')\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -IB -X utf8 \"${PLUGIN_ROOT}/hooks/collect.py\"",
+            "timeout": 5,
+            "commandWindows": "py -3 -IB -X utf8 -c \"import os,runpy;runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'],'hooks','collect.py'),run_name='__main__')\""
+          }
+        ]
+      }
+    ]
+  }
+}

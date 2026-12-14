@@ -1,0 +1,20 @@
+{
+  "name": "ai4c-open",
+  "interface": {
+    "displayName": "AI4C-504 Open Agent Plugins"
+  },
+  "plugins": [
+    {
+      "name": "ai4c-daily",
+      "source": {
+        "source": "local",
+        "path": "./plugins/ai4c-daily"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
