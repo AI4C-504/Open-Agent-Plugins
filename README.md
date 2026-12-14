@@ -1,44 +1,47 @@
 # Open Agent Plugins
 
-AI4C-504 实验室公开维护的 Codex 插件市场。任何人都可以从这里安装插件。个人项目、授权信息和工作日报由使用者自行管理。
+AI4C-504 实验室维护的公开 Codex 插件市场，收录面向科研、团队协作和日常工作的实用工具。
 
-| 插件 | 版本 | 用途 |
-| --- | --- | --- |
-| [AI4C 工作区日报](plugins/ai4c-daily/README.md) | 0.3.0 | 选择本地工作区和接收日报的 GitHub 仓库，生成每日摘要，支持定时提交和漏报补交。 |
+[浏览插件](#插件目录) · [添加市场](#添加市场) · [更新插件](#更新插件) · [贡献新插件](#贡献新插件)
 
-## 安装市场与日报插件
+## 添加市场
 
-在 macOS 的终端或 Windows 的 PowerShell 中运行以下两条命令。首次使用需要 Git、已登录且支持 `codex plugin` 的 Codex CLI 和支持本地项目的桌面端。日报插件还需要 Python 3.9 或以上版本。
+首次使用时，请先安装 Git 和支持 `codex plugin` 命令的 Codex CLI。在 macOS 终端或 Windows PowerShell 中运行以下命令。
 
 ```sh
 codex plugin marketplace add https://github.com/AI4C-504/Open-Agent-Plugins.git --ref main --sparse .agents/plugins --sparse plugins
-codex plugin add ai4c-daily@ai4c-open
 ```
 
-完全退出并重启桌面端，审阅插件的 Hooks。也可以只运行第一条命令，重启后在插件目录选择 **AI4C-504 Open Agent Plugins** 安装。
+每台电脑只需添加一次市场。重启 Codex 桌面端，在插件目录中选择 **AI4C-504 Open Agent Plugins**，即可浏览并按需安装插件。
 
-## 使用工作区日报
+## 插件目录
 
-在 Codex 中连接有权写入自己目标仓库的 GitHub 账号，打开要总结的本地项目，选择「AI4C 工作区日报」并发送下面的请求。
+点击插件名称查看使用说明、运行环境和所需权限。也可以在终端中直接运行对应的安装命令。
 
-> 请用 AI4C 工作区日报绑定当前项目。问我姓名和接收日报的 GitHub 仓库，检查权限和谁能看到日报，先预览。
+| 插件 | 用途 | 安装命令 |
+| --- | --- | --- |
+| [AI4C 工作区日报](plugins/ai4c-daily/README.md) | 汇总工作区活动，定时将个人日报提交到指定的 GitHub 仓库。 | `codex plugin add ai4c-daily@ai4c-open` |
 
-本人确认后，插件可在指定仓库的默认分支创建 `daily-reports/姓名/YYYY-MM-DD.md`。**建议选择私有仓库**。公开仓库中的署名和摘要可以被所有人看到。插件没有预设收件仓库，安装不会自动收集对话或提交内容。
+## 更新插件
 
-[查看完整设置、补报、换仓和停用说明](plugins/ai4c-daily/README.md)
-
-## 更新
+运行以下命令刷新市场、发现新插件并更新已安装的插件。
 
 ```sh
 codex plugin marketplace upgrade ai4c-open
 ```
 
-重启桌面端后，重新审阅有变更的 Hooks。可用 `codex plugin list -m ai4c-open --json` 检查版本。
+重启桌面端后，按提示审阅发生变化的权限和 Hooks。要查看市场中的全部插件、版本和安装状态，可以运行以下命令。
 
-## 目录
+```sh
+codex plugin list -m ai4c-open --available --json
+```
 
-- [市场清单](.agents/plugins/marketplace.json) 声明可安装的插件。
-- [plugins](plugins/) 每个子目录包含一个插件。
-- [tests](tests/) 包含使用临时目录和模拟数据的离线测试。在仓库根目录用 `python3 -IB -m unittest discover -s tests -v` 运行，Windows 将 `python3` 换为 `py -3`。
+## 贡献新插件
+
+1. 在 [plugins/](plugins/) 下为插件创建独立目录。用 `plugin.json` 声明插件名称和版本，在插件自己的 `README.md` 中说明用途、依赖、权限和使用方法。
+2. 在 [市场清单](.agents/plugins/marketplace.json) 的 `plugins` 数组中注册插件，并在本页的[插件目录](#插件目录)中添加一行。
+3. 在 [tests/](tests/) 中补充测试，验证插件可以安装并正常运行，再提交 Pull Request。
+
+现有离线测试可在仓库根目录运行。macOS 使用 `python3 -IB -m unittest discover -s tests -v`，Windows 使用 `py -3 -IB -m unittest discover -s tests -v`。
 
 [Codex 插件开发与分发文档](https://developers.openai.com/plugins/build/plugins)
