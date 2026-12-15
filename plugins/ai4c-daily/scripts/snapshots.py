@@ -1,12 +1,14 @@
 """Local snapshot and aggregate facts only. No publisher, CLI agent or network client."""
 import collections
 import datetime as dt
+import difflib
 import errno
 import fnmatch
 import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import re
 import sqlite3
 import stat
 import tempfile
@@ -29,6 +31,23 @@ IGNORE = [".git", ".svn", ".hg", ".codex", ".env*", ".ssh", ".DS_Store",
           "node_modules", ".venv", "venv", "__pycache__", ".cache", "dist",
           "build", "target", "*.pem", "*.key", "*.p12", "id_rsa*", "credentials*",
           "secrets*", ".npmrc", ".netrc", ".pypirc"]
+TEXT_FILE_LIMIT = 64 * 1024
+TEXT_TOTAL_LIMIT = 8 * 1024 * 1024
+DIFF_LIMIT = 48 * 1024
+TEXT_TYPES = frozenset("""
+    txt md markdown rst tex org adoc py pyw r jl m java kt scala js jsx ts tsx
+    c h cc cpp cxx hpp rs go cs rb php swift html css scss less vue sql sh ps1 lua
+""".split())
+PRIVATE_PATH = re.compile(
+    r"credential|password|passwd|secret|token|private|api[-_]?key|auth|keystore|"
+    r"(?:^|[./_-])(?:key|keys|env|config|settings|id_rsa|id_ed25519|daily-reports?)(?:$|[./_-])",
+    re.IGNORECASE)
+PRIVATE_CONTENT = re.compile(
+    r"-----BEGIN [^\n]*?PRIVATE KEY-----|"
+    r"(?:bearer\s+|sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-)[\w./+=-]{6,}|"
+    r"(?:api[-_]?key|password|passwd|secret|authorization|token|密码|密钥)['\"]?\s*[:=：]|"
+    r"\b\w{1,16}://[^\s/:]+:[^\s]+@|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]",
+    re.IGNORECASE)
 PERIODS = """CREATE TABLE IF NOT EXISTS periods(
     day TEXT PRIMARY KEY, start REAL NOT NULL, end REAL NOT NULL CHECK(end>start));"""
 SCHEMA = PERIODS + """
@@ -115,7 +134,7 @@ def windows_handle_path(file):
     return PureWindowsPath(value)
 
 
-def fingerprint(directory, name, before):
+def fingerprint(directory, name, before, capture=None):
     if directory is None:
         stream = open(name, "rb")
     else:
@@ -127,17 +146,141 @@ def fingerprint(directory, name, before):
         opened = os.fstat(f.fileno())
         # Windows fstat and lstat expose differing mode/device fields.
         if (not stat.S_ISREG(opened.st_mode) or
+                (capture is not None and opened.st_nlink != 1) or
                 (opened.st_size, opened.st_mtime_ns) != (before.st_size, before.st_mtime_ns) or
                 (directory is not None and not os.path.samestat(opened, before))):
             raise OSError("文件已变动，请稍后重试")
         h = hashlib.sha256()
         for block in iter(lambda: f.read(1024 * 1024), b""):
             h.update(block)
+            if capture is not None:
+                if len(capture) + len(block) > before.st_size:
+                    raise OSError("读取时文件发生变动，保留旧快照")
+                capture.extend(block)
         after = os.fstat(f.fileno())
         if (opened.st_mtime_ns, opened.st_size, opened.st_ctime_ns) != (
                 after.st_mtime_ns, after.st_size, after.st_ctime_ns):
             raise OSError("读取时文件发生变动，保留旧快照")
         return h.hexdigest()
+
+
+def _has_text_tables(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='text_base'").fetchone()
+
+
+class _TextCapture:
+    """Use the same checked file descriptor as the fingerprint. Never run project code."""
+    def __init__(self, db, reset=False):
+        self.old = {} if reset or not _has_text_tables(db) else dict(db.execute("SELECT path,body FROM text_base"))
+        self.new = {}
+        self.left = TEXT_TOTAL_LIMIT
+        self.reset = reset
+
+    def eligible(self, rel, st):
+        return (st.st_nlink == 1 and st.st_size <= min(TEXT_FILE_LIMIT, self.left)
+                and not any(part.startswith(".") for part in rel.split("/"))
+                and Path(rel).suffix[1:].lower() in TEXT_TYPES
+                and not PRIVATE_PATH.search(rel))
+
+    def keep(self, rel, st, raw=None):
+        if raw is None:
+            text = self.old.get(rel)
+            if text is None:
+                return
+        else:
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return
+            if PRIVATE_CONTENT.search(text) or len(text.splitlines()) > 5000:
+                return
+        self.new[rel] = text
+        self.left -= st.st_size
+
+    def differences(self, events):
+        # No file name, path or unchanged lines are included in the model input.
+        details, warnings = [], []
+        left = DIFF_LIMIT
+        skipped = 0
+        for rel, action in sorted(events):
+            before = "" if action == "新增" else self.old.get(rel)
+            after = "" if action == "删除" else self.new.get(rel)
+            if before is None or after is None:
+                skipped += 1
+                continue
+            lines = difflib.unified_diff(before.splitlines(), after.splitlines(), n=0, lineterm="")
+            next(lines, None)
+            next(lines, None)
+            patch = "\n".join(lines)
+            if not patch:
+                skipped += 1
+                continue
+            size = len(patch.encode("utf-8"))
+            if size > left:
+                patch = patch.encode("utf-8")[:left].decode("utf-8", errors="ignore")
+                warnings.append("文本差异已达本期总量上限，剩余内容已省略")
+            if patch:
+                details.append({"类型": Path(rel).suffix[1:].lower(), "变更": action, "差异": patch})
+            left -= size
+            if left < 0:
+                break
+        if skipped:
+            warnings.append(f"{skipped} 个文件仅计数，可能因敏感、非文本、格式变化、缺少基线或超过大小限制")
+        return {"文件差异": details, "差异局限": warnings}
+
+
+def _save_text(db, capture, ts=None, events=None):
+    if capture is None and not _has_text_tables(db):
+        return
+    db.execute("CREATE TABLE IF NOT EXISTS text_base(path TEXT PRIMARY KEY, body TEXT NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS text_delta(ts REAL PRIMARY KEY, payload TEXT NOT NULL)")
+    if capture is None or capture.reset:
+        db.execute("DELETE FROM text_base")
+        db.execute("DELETE FROM text_delta")
+        if capture is None:
+            return
+    db.executemany("DELETE FROM text_base WHERE path=?", ((p,) for p in capture.old.keys() - capture.new.keys()))
+    db.executemany("INSERT OR REPLACE INTO text_base VALUES(?,?)",
+                   ((p, t) for p, t in capture.new.items() if capture.old.get(p) != t))
+    if ts is not None:
+        db.execute("""DELETE FROM text_delta WHERE ts IN (
+            SELECT p.end FROM periods p JOIN reports r ON r.day=p.day
+            WHERE r.status IN ('sent','empty','archived'))""")
+        db.execute("INSERT INTO text_delta VALUES(?,?)", (ts, encode(capture.differences(events))))
+
+
+def reset_text_baseline(db, cfg):
+    """Call inside the caller's transaction on opt-in, opt-out or destination change."""
+    if cfg.get("file_details") is not True:
+        _save_text(db, None)
+        return None
+    capture = _TextCapture(db, reset=True)
+    _, files, _ = compare(db, cfg, capture)
+    # Keep hashes aligned with consent. A file created before opt-in or during a
+    # pause must not appear as a full addition when collecting the next interval.
+    db.execute("DELETE FROM files")
+    db.executemany("INSERT INTO files VALUES(?,?,?)", ((p, *v) for p, v in files.items()))
+    _save_text(db, capture)
+    return files
+
+
+def text_facts(db, end_ts):
+    """Retry only with the diff frozen at this period's cutoff, never from the live tree."""
+    if _has_text_tables(db):
+        row = db.execute("SELECT payload FROM text_delta WHERE ts=?", (end_ts,)).fetchone()
+        if row:
+            return json.loads(row[0])
+    return {"文件差异": [], "差异局限": ["本期没有已授权的文本差异快照"]}
+
+
+def preview_changes(db, cfg):
+    capture = _TextCapture(db) if cfg.get("file_details") is True else None
+    _, _, events = compare(db, cfg, capture)
+    return events, capture.differences(events) if capture else {}
+
+
+def preview_text(db, cfg):
+    return preview_changes(db, cfg)[1]
 
 
 def fail(error):
@@ -154,7 +297,7 @@ def walk_paths(root):
         yield path, dirs, files, None
 
 
-def compare(db, cfg):
+def compare(db, cfg, capture=None):
     root = Path(cfg["workspace"])
     if linked(root.lstat()) or not root.is_dir() or root.resolve() != root:
         raise OSError("工作区不可用或路径改变，保留上一份快照")
@@ -170,6 +313,9 @@ def compare(db, cfg):
         dirs[:] = [d for d in dirs if not skip(d)]
         if Path(base) == root:
             dirs[:] = [d for d in dirs if d.casefold() not in ("daily-reports", "daily-report")]
+        if capture:
+            dirs.sort()
+            files.sort()
         for name in files:
             if skip(name):
                 continue
@@ -180,7 +326,12 @@ def compare(db, cfg):
             rel = path.relative_to(root).as_posix()
             stamp = f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
             prev = old.get(rel)
-            sha = prev[1] if prev and stamp == prev[0] else fingerprint(fd, path if fd is None else name, st)
+            reusable = prev and stamp == prev[0] and not (capture and capture.reset)
+            detail = capture and capture.eligible(rel, st)
+            raw = bytearray() if detail and not reusable else None
+            sha = prev[1] if reusable else fingerprint(fd, path if fd is None else name, st, raw)
+            if detail:
+                capture.keep(rel, st, raw)
             new[rel] = (stamp, sha)
             if not prev or sha != prev[1]:
                 events.append((rel, "修改" if prev else "新增"))
@@ -192,7 +343,8 @@ def compare(db, cfg):
 
 def scan(db, cfg, now):
     # Only called for initialization and when the 08:00 snapshot is due.
-    old, new, events = compare(db, cfg)
+    capture = _TextCapture(db) if cfg.get("file_details") is True else None
+    old, new, events = compare(db, cfg, capture)
     last = db.execute("SELECT MAX(ts) FROM scans").fetchone()[0]
     day = str(local(now).date() if last is None else report_day(now))
     due = str(next_morning(now))
@@ -211,6 +363,7 @@ def scan(db, cfg, now):
                        ((p, s, h) for p, (s, h) in new.items() if old.get(p) != (s, h)))
         db.execute("INSERT INTO scans VALUES(?)", (ts,))
         db.executemany("INSERT INTO changes VALUES(?,?,?)", ((ts, p, a) for p, a in events))
+        _save_text(db, capture, ts if last is not None else None, events)
     return len(new), len(events)
 
 

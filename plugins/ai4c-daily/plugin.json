@@ -1,18 +1,18 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "ai4c-daily",
-  "version": "0.3.0",
-  "description": "为自己选择的本地项目生成工作日报。自定义姓名与 GitHub 目标仓库，支持北京时间 08:00 自动上报和会话补报。",
+  "version": "0.4.0",
+  "description": "汇总绑定工作区自上次日报以来每个可用会话的新增内容及文件变化，在独立 Codex 会话中生成摘要，授权后提交到指定的 GitHub 仓库。",
   "extensions": {
     "com.openai": {
       "hooks": "./hooks/hooks.json",
       "interface": {
         "displayName": "AI4C 工作区日报",
-        "shortDescription": "把每天的工作摘要提交到自己指定的 GitHub 仓库。",
+        "shortDescription": "跨会话汇总本期工作进展，提交到自己的 GitHub 仓库。",
         "defaultPrompt": [
-          "绑定当前工作区，询问我的姓名和接收日报的 GitHub 仓库，先预览。",
-          "启用每天北京时间 08:00 提交和会话补报。",
-          "更换我的日报目标仓库，先核对可见范围。"
+          "绑定当前工作区，向我说明完整会话和文本差异的读取范围，先预览。",
+          "升级我的日报配置，检查哪些会话有新增内容，暂不发布。",
+          "启用每天北京时间 08:00 上报和漏报补交。"
         ]
       }
     }

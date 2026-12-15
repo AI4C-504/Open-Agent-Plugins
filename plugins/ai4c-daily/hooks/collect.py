@@ -60,7 +60,7 @@ def collect(event):
     if conf.is_symlink() or (HOME / "events.db").is_symlink() or not conf.is_file() or kind not in FIELDS or not event.get("cwd"):
         return
     cfg = json.loads(conf.read_text(encoding="utf-8"))
-    if not cfg.get("consent") or cfg.get("paused", False):
+    if not cfg.get("consent") or cfg.get("paused", False) or cfg.get("history_enabled"):
         return
     root = Path(cfg["workspace"])
     cwd = Path(event["cwd"])
@@ -83,7 +83,10 @@ def collect(event):
         with db:
             # A migration can pause collection while an earlier event waits on SQLite.
             db.execute("BEGIN IMMEDIATE")
-            if conf.is_symlink() or (HOME / "events.db").is_symlink() or not conf.is_file() or json.loads(conf.read_text(encoding="utf-8")).get("paused"):
+            if conf.is_symlink() or (HOME / "events.db").is_symlink() or not conf.is_file():
+                return
+            active = json.loads(conf.read_text(encoding="utf-8"))
+            if active.get("paused") or active.get("history_enabled") or not active.get("consent"):
                 return
             if db.execute("SELECT root FROM state").fetchone() != (str(root),):
                 return

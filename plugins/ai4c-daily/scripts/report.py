@@ -28,6 +28,7 @@ def load(name, relative):
 collector = load("collector", "hooks/collect.py")
 snap = load("snapshots", "scripts/snapshots.py")
 dest = load("destination", "scripts/destination.py")
+history = load("history", "scripts/history.py")
 
 
 def read(path):
@@ -70,7 +71,10 @@ def bind(args, anchor, workspace):
         raise ValueError("自定义数据目录必须为空")
     require_single_job(workspace)
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if getattr(args, "file_details", False) and not getattr(args, "history", False):
+        raise ValueError("文件差异需随完整会话模式单独启用")
     cfg = dict(**target, workspace=str(workspace),
+               history_enabled=getattr(args, "history", False), file_details=getattr(args, "file_details", False),
                consent=True, paused=False, auto_publish=False, excerpt_chars=600, exclude=[])
     # Reserve an empty database under the data directory. Publishing config activates hooks.
     with tempfile.TemporaryDirectory(dir=home) as staging:
@@ -101,7 +105,8 @@ def change_target(args, db, cfg, home, now):
     if pending(db) and not getattr(args, "archive_pending", False):
         raise ValueError("还有旧目标的待交日报，请先完成提交，或确认仅保留在本机后用 --archive-pending")
     require_single_job(Path(cfg["workspace"]))
-    _, files, _ = snap.compare(db, cfg)
+    if not cfg.get("file_details"):
+        _, files, _ = snap.compare(db, cfg)
     # A crash during migration must not allow the old automation to send to the new target.
     cfg["auto_publish"] = False
     snap.atomic(home / "config.json", snap.encode(cfg))
@@ -110,10 +115,14 @@ def change_target(args, db, cfg, home, now):
         db.execute("UPDATE reports SET status='archived' WHERE status='draft'")
         db.execute("""INSERT INTO reports(day,status)
                     SELECT day,'archived' FROM periods WHERE day NOT IN (SELECT day FROM reports)""")
-        db.execute("DELETE FROM files")
-        db.executemany("INSERT INTO files VALUES(?,?,?)", ((p,*v) for p,v in files.items()))
+        if cfg.get("file_details"):
+            snap.reset_text_baseline(db, cfg)
+        else:
+            db.execute("DELETE FROM files")
+            db.executemany("INSERT INTO files VALUES(?,?,?)", ((p,*v) for p,v in files.items()))
         db.execute("INSERT INTO scans VALUES(?)", (now,))
         db.execute("UPDATE state SET next_day=MAX(next_day,?)", (str(snap.next_morning(now)),))
+        db.execute("DELETE FROM summary_cache")
     cfg.update(target)
     cfg["target_since"] = now
     snap.atomic(home / "config.json", snap.encode(cfg))
@@ -130,6 +139,60 @@ def sha(text):
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\x00" + data).hexdigest()
 
 
+def interval_start(db, cfg, end):
+    # The checkpoint is the data cutoff of the last read-back-confirmed report.
+    # In particular a failed upload or an empty scan is not a new conversation cutoff.
+    last = db.execute("""SELECT MAX(p.end) FROM periods p JOIN reports r ON r.day=p.day
+                       WHERE r.status='sent' AND p.end<=?""", (end,)).fetchone()[0]
+    first = db.execute("SELECT MIN(ts) FROM scans").fetchone()[0]
+    return max(first, last or first, cfg.get("target_since", first))
+
+
+def history_plan(db, cfg, start, end, preview=False):
+    since = interval_start(db, cfg, start if not preview else end)
+    if preview:
+        changes, changes_text = snap.preview_changes(db,cfg)
+        files = [action for _, action in changes]
+    else:
+        files = [row[0] for row in db.execute("SELECT action FROM changes WHERE ts=?", (end,))]
+    facts = {"日期":str(snap.local(end).date() if preview else snap.report_day(end)),
+             "时区":snap.TZ_NAME,"开始":snap.local(since).isoformat(),"截止":snap.local(end).isoformat(),
+             "文件数":len(files), "变更次数":{kind:files.count(kind) for kind in sorted(set(files))},
+             "局限":[]}
+    if since != start:
+        facts["文件统计开始"] = snap.local(start).isoformat()
+    if end - since > 86400 + 3600:
+        facts["局限"].append("跨日汇总，文件仅反映实际扫描之间的净变化")
+    if cfg.get("file_details") is True:
+        details = changes_text if preview else snap.text_facts(db,end)
+        facts.update(history.sanitize(details,collector.clean))
+    return dict(facts=facts, lower=since, upper=end)
+
+
+def set_history(args, cfg, db, home, now):
+    enabled = args.action == "history-on"
+    if enabled and (not args.consent or cfg["paused"]):
+        raise ValueError("需恢复项目，并由本人授权读取本次统计范围内的工作区会话")
+    if db.execute("SELECT 1 FROM delivery_lease WHERE expires>?", (now,)).fetchone() and enabled:
+        raise ValueError("请等当前投递结束后再切换读取范围")
+    details = enabled and getattr(args, "file_details", False)
+    if enabled and cfg.get("history_enabled") and details == cfg.get("file_details"):
+        return
+    cfg["auto_publish"] = False
+    if not enabled and cfg.get("history_enabled"):
+        cfg["history_stopped"] = now
+    if enabled and "history_stopped" in cfg:
+        cfg.setdefault("history_pauses", []).append([cfg.pop("history_stopped"),now])
+    cfg["history_enabled"] = enabled
+    with db:
+        db.execute("DELETE FROM delivery_lease WHERE automatic=1")
+        db.execute("DELETE FROM summary_cache")
+        if details != cfg.get("file_details", False):
+            cfg["file_details"] = details
+            snap.reset_text_baseline(db,cfg)
+    snap.atomic(home / "config.json", snap.encode(cfg))
+
+
 def run(args, db, cfg, home, now):
     """Called under run.lock. A short lease also covers the remote steps between commands."""
     state = db.execute("SELECT root, next_day FROM state").fetchone()
@@ -139,6 +202,10 @@ def run(args, db, cfg, home, now):
     action = args.action
     db.execute("""CREATE TABLE IF NOT EXISTS delivery_lease(
         slot INTEGER PRIMARY KEY CHECK(slot=1), token TEXT, expires REAL, automatic INTEGER)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS summary_cache(
+        day TEXT, digest TEXT, body TEXT, PRIMARY KEY(day,digest))""")
+    if action in ("history-on","history-off"):
+        set_history(args,cfg,db,home,now)
     if action == "set-target":
         change_target(args, db, cfg, home, now)
         state = db.execute("SELECT root,next_day FROM state").fetchone()
@@ -148,6 +215,13 @@ def run(args, db, cfg, home, now):
         if action == "auto-on" and (not args.consent or cfg["paused"]):
             raise ValueError("请先恢复采集并单独同意定时上报和会话补报")
         if action in ("pause", "resume"):
+            if action == "pause" and not cfg["paused"]:
+                cfg["paused_since"] = now
+            if action == "resume" and cfg["paused"]:
+                cfg.setdefault("history_pauses", []).append([cfg.pop("paused_since",0),now])
+                if cfg.get("file_details"):
+                    with db:
+                        snap.reset_text_baseline(db,cfg)
             cfg["paused"] = action == "pause"
         else:
             cfg["auto_publish"] = action == "auto-on"
@@ -155,11 +229,13 @@ def run(args, db, cfg, home, now):
         if action in ("pause", "auto-off"):
             with db:
                 db.execute("DELETE FROM delivery_lease WHERE automatic=1 OR ?", (int(cfg["paused"]),))
-    if action in ("status", "pause", "resume", "auto-on", "auto-off", "set-target"):
+    if action in ("status", "pause", "resume", "auto-on", "auto-off", "set-target", "history-on", "history-off"):
         row = pending(db)
         return dict(state="bound", **dest.fields(cfg), workspace=cfg["workspace"], paused=cfg["paused"],
                     directory=f"daily-reports/{cfg['name']}/",
                     auto_publish=cfg.get("auto_publish") is True,
+                    history_enabled=cfg.get("history_enabled") is True, file_details=cfg.get("file_details") is True,
+                    history_start=snap.local(interval_start(db,cfg,now)).isoformat(),
                     data_dir=str(home), next_day=state[1], pending=row[0] if row else None,
                     last_sent=db.execute("SELECT MAX(r.day) FROM reports r JOIN periods p ON r.day=p.day "
                                          "WHERE r.status='sent' AND p.end>?", (cfg.get("target_since", 0),)).fetchone()[0],
@@ -178,7 +254,13 @@ def run(args, db, cfg, home, now):
                     path=directory + ".gitkeep", content="")
     if action == "preview":
         start = db.execute("SELECT MAX(ts) FROM scans").fetchone()[0]
+        if cfg.get("history_enabled"):
+            if not getattr(args,"worker",False):
+                return dict(state="worker_required", command="catchup.py --preview")
+            return dict(state="preview", **history_plan(db,cfg,start,now,preview=True))
         return dict(state="preview", facts=snap.facts(db, start, now, snap.compare(db, cfg)[2]))
+    if action == "prepare" and cfg.get("history_enabled") and not getattr(args,"worker",False):
+        return dict(state="worker_required", command="catchup.py --scheduled" if automatic else "catchup.py --submit --consent")
     lease = db.execute("SELECT token,automatic FROM delivery_lease WHERE expires>?", (now,)).fetchone()
     token = getattr(args, "lease", None)
     if action == "prepare" and lease:
@@ -196,7 +278,7 @@ def run(args, db, cfg, home, now):
     if action == "prepare" and snap.report_day(now) >= dt.date.fromisoformat(state[1]):
         snap.scan(db, cfg, now)
     row = pending(db)
-    while row and row[3] is None and action == "prepare":
+    while row and row[3] is None and action == "prepare" and not cfg.get("history_enabled"):
         day, start, end = row[:3]
         data = snap.facts(db, start, end)
         if data["用户输入数"] or data["助手回复数"] or data["文件数"]:
@@ -224,6 +306,22 @@ def run(args, db, cfg, home, now):
         fields["lease"] = token
     if action != "prepare" and args.date != day:
         raise ValueError("请先处理最早一份未完成的快照")
+    if action in ("renew","empty","part"):
+        if not lease or not cfg.get("history_enabled") or status:
+            raise ValueError("会话授权或投递状态已改变")
+        with db:
+            if action == "empty":
+                db.execute("INSERT INTO reports(day,status) VALUES(?,'empty')", (day,))
+                db.execute("DELETE FROM summary_cache WHERE day=?", (day,))
+                db.execute("DELETE FROM delivery_lease")
+                return dict(state="empty")
+            db.execute("UPDATE delivery_lease SET expires=? WHERE token=?", (now+LEASE_SECONDS,token))
+            if action == "part":
+                if args.text:
+                    db.execute("INSERT OR REPLACE INTO summary_cache VALUES(?,?,?)",(day,args.digest,args.text))
+                cached = db.execute("SELECT body FROM summary_cache WHERE day=? AND digest=?", (day,args.digest)).fetchone()
+                return dict(body=cached[0] if cached else None)
+        return dict(state="renewed")
     if action == "ack":
         if status != "draft" or not secrets.compare_digest(sha(body), args.sha):
             raise ValueError("远端文件校验失败，已保留草稿")
@@ -232,6 +330,8 @@ def run(args, db, cfg, home, now):
             db.execute("DELETE FROM delivery_lease")
         return dict(state="sent", **fields)
     if not status and action == "prepare":
+        if cfg.get("history_enabled"):
+            return dict(state="due", **history_plan(db,cfg,start,end), **fields)
         return dict(state="due", facts=snap.facts(db, start, end), **fields)
     if not status:
         content = (args.text if hasattr(args, "text") else sys.stdin.read(4100)).strip()
@@ -244,6 +344,7 @@ def run(args, db, cfg, home, now):
         with db:
             db.execute("INSERT INTO reports(day,payload,target,status) VALUES(?,?,?,'draft')",
                        (day, body, target))
+            db.execute("DELETE FROM summary_cache WHERE day=?", (day,))
     snap.atomic(home / "reports" / (day + ".md"), body)
     return dict(state="draft", content=body, blob_sha=sha(body), **fields)
 
@@ -266,8 +367,11 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser()
     cmd = parser.add_subparsers(dest="action", required=True)
-    for action in ("status","pause","resume","preview","auto-off"):
+    for action in ("status","pause","resume","preview","auto-off","history-off"):
         cmd.add_parser(action)
+    expansion = cmd.add_parser("history-on")
+    expansion.add_argument("--consent",action="store_true")
+    expansion.add_argument("--file-details",action="store_true")
     cmd.add_parser("auto-on").add_argument("--consent", action="store_true")
     cmd.add_parser("init-directory").add_argument("--consent", action="store_true")
     cmd.add_parser("release").add_argument("--lease", required=True)
@@ -286,6 +390,8 @@ def main():
         new.add_argument("--consent", action="store_true")
         if action == "bind":
             new.add_argument("--data-dir")
+            new.add_argument("--history", action="store_true")
+            new.add_argument("--file-details", action="store_true")
         else:
             new.add_argument("--archive-pending", action="store_true")
     for action in ("draft", "ack"):
